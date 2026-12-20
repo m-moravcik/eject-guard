@@ -294,7 +294,35 @@ The label stays a plain `Image`, which the menu bar never scales. VibeRes and
 ClipShot draw theirs the same way.
 
 The breathing is driven by `GuardController.backupPhase`, an integer advanced
-four times a second - and only while a backup is actually running.
+four times a second - and only while a backup is actually running and somebody
+could see it (`BreathingGate`). With the displays asleep, the screen locked or
+another user on the console, which is when Time Machine likes to run, the icon
+holds a still backup pose instead; with Reduce Motion on it always does. The
+still pose is the middle of the cycle: full ink, and without a percentage the
+travelling segment parked mid-bar, because step 0 parks it before the bar
+where it draws nothing.
+
+**Every breath costs CPU in this process.** A new image in a status item makes
+AppKit snapshot it for the menu bar (`-[NSStatusItem _updateReplicants]`),
+switching the view's appearance and laying it out each time. Measured on
+macOS 27.0.1 with `./bench.sh` and `sample`:
+
+| | CPU a frame | at 4 Hz |
+|---|---|---|
+| icon hidden by a menu bar manager | ~2 ms | ~0.9% |
+| visible, `MenuBarExtra` label (what ships) | ~9 ms | ~3.8% |
+| visible, `NSStatusItem.button.image` set directly | ~6 ms | ~2.3% |
+| visible, the installed app after 25 days running | ~50 ms | ~20% |
+
+The last row went back to the second one on a restart, in the middle of the
+same backup: the cost of a frame grows with the age of the process, for a
+reason not yet found. So when the breathing stops after a minute or more, the
+log gets one line with its frames, CPU and cost per frame, next to how long the
+process has been up (`BreathingMeter`). The same frames are `os_signpost`
+events under the app's subsystem, category `MenuBarIcon`, for Instruments.
+`./bench.sh` measures a frame without the app: it puts a real icon in the menu
+bar, so a menu bar manager that hides new items has to be told to show it, or
+it measures the hidden row.
 
 **When the guard ejects a disk, the icon plays a two second animation**: a beat,
 then the triangle crouches as the bar drains, launches out of the frame, and
@@ -422,6 +450,7 @@ Sources/Icon/     the menu bar icon and its animator, compiled into the app and 
 Sources/App/      the SwiftUI menu bar app
 Sources/CLI/      the command line tool, shipped at Contents/Helpers/eject-guard
 Sources/Preview/  renders the popover to PNG so the layout can be reviewed
+Sources/Bench/    measures what a frame of the menu bar icon costs (bench.sh)
 Resources/        en, sk, cs, de, es and fr translations, copied into the bundle
 Tests/            unit tests over Sources/Core and Sources/Icon
 ```
@@ -461,6 +490,7 @@ this project has been so far:
 | Reconnecting | A volume diskutil no longer knows was unplugged; an empty mount point is attached but down. Nothing is mounted while a meeting runs or is about to start, back-to-back meetings chain, a day-old entry is dropped, and only a UUID reaches diskutil. An unlock macOS refused for want of Full Disk Access is told apart, and its notification opens that setting. |
 | `LiftIcon` | Every state and animation frame is a template image on the fixed canvas, or the menu bar cannot tint it. Its size is anchored on `externaldrive`: an icon smaller than its neighbours was the complaint before it. Idle and armed have to differ at 1x, not only at 2x. |
 | `MenuBarIconAnimator` | Plays only on a disk actually ejected or mounted again, runs no timer at rest, restarts on a burst instead of stacking timers, and respects Reduce Motion. |
+| `BreathingGate`, `BreathingMeter` | The backup breathing stops when nobody can see it, its still pose still shows a backup, and the log line reports the cost of a frame. |
 
 The tests were checked by putting two real bugs back in: removing the hand
 written config decoder, and dropping the ticked-disk filter. Both were caught.
