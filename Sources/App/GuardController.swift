@@ -87,8 +87,12 @@ final class GuardController {
     /// pass spends minutes retrying an unmount every poll would otherwise
     /// queue its own read, and they would all run back to back afterwards.
     private var isBackupRefreshQueued = false
-    /// Advances `backupPhase`. Pure bookkeeping, no process is spawned.
+    /// Advances `backupPhase`. Pure bookkeeping, no process is spawned, but
+    /// every step is a new menu bar image, and that is not free - see
+    /// `BreathingGate`. Runs only while somebody could see it.
     private var breatheTimer: Timer?
+    @ObservationIgnored private var breathingGate = BreathingGate()
+    @ObservationIgnored private let breathingMeter = BreathingMeter()
     private var pendingReschedule: DispatchWorkItem?
     private var isScanning = false
     private var rescanWhenIdle = false
@@ -119,7 +123,8 @@ final class GuardController {
     private let backupPollWhileRunning: TimeInterval = 5
     private let backupPollWhileIdle: TimeInterval = 20
     /// Eight steps of a two second cycle: slow enough to read as breathing
-    /// rather than blinking, cheap enough to run for the length of a backup.
+    /// rather than blinking. Each step is a menu bar snapshot, so it runs only
+    /// while somebody can see it - see `BreathingGate`.
     static let breatheSteps = LiftIcon.breatheSteps
     private let breatheInterval: TimeInterval = 0.25
 
@@ -300,29 +305,66 @@ final class GuardController {
         }
         if starting { refreshBackupStatus() }
 
-        // The breathing only exists while there is something to breathe about.
-        if isBackupRunning {
-            if breatheTimer == nil {
-                breatheTimer = Timer.scheduledTimer(
-                    withTimeInterval: breatheInterval, repeats: true) { _ in
-                    MainActor.assumeIsolated {
-                        self.backupPhase = (self.backupPhase + 1) % Self.breatheSteps
-                    }
-                }
-            }
-        } else {
-            breatheTimer?.invalidate()
-            breatheTimer = nil
-            backupPhase = 0
-        }
+        updateBreathing()
     }
 
     private func stopBackupWatch() {
         backupTimer?.invalidate()
         backupTimer = nil
+        stopBreathing()
+        backupPhase = 0
+    }
+
+    /// The breathing only exists while there is something to breathe about
+    /// and somebody to see it. A backup on a Mac with its displays asleep or
+    /// its screen locked, which is when Time Machine likes to run, shows a
+    /// still pose instead, and so does one with Reduce Motion on.
+    private func updateBreathing() {
+        if breathingGate.breathes(backupRunning: isBackupRunning) {
+            guard breatheTimer == nil else { return }
+            breathingMeter.begin()
+            breatheTimer = Timer.scheduledTimer(
+                withTimeInterval: breatheInterval, repeats: true) { _ in
+                MainActor.assumeIsolated {
+                    self.backupPhase = (self.backupPhase + 1) % Self.breatheSteps
+                    self.breathingMeter.frame()
+                }
+            }
+            // Coalesced with other wake-ups; a breath a few ms late is invisible.
+            breatheTimer?.tolerance = breatheInterval / 10
+        } else {
+            stopBreathing()
+            let still = isBackupRunning ? BreathingGate.stillPhase : 0
+            if backupPhase != still { backupPhase = still }
+        }
+    }
+
+    private func stopBreathing() {
         breatheTimer?.invalidate()
         breatheTimer = nil
-        backupPhase = 0
+        // A minute or more says something; a breath cut short by a lock says
+        // nothing and would only fill the log.
+        if let summary = breathingMeter.end(), summary.seconds >= 60 {
+            Log.write(summary.logLine)
+        }
+    }
+
+    private func updateBreathingGate(_ change: (inout BreathingGate) -> Void) {
+        var gate = breathingGate
+        change(&gate)
+        guard gate != breathingGate else { return }
+        breathingGate = gate
+        updateBreathing()
+    }
+
+    /// Who could be looking at the menu bar, as macOS reports it at launch.
+    private static func initialBreathingGate() -> BreathingGate {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any] ?? [:]
+        return BreathingGate(
+            screensAsleep: false,
+            screenLocked: session["CGSSessionScreenIsLocked"] as? Bool ?? false,
+            sessionInactive: !(session[kCGSessionOnConsoleKey as String] as? Bool ?? true),
+            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
     }
 
     var hiddenDiskCount: Int { config.dismissedDiskIDs.count }
@@ -423,6 +465,31 @@ final class GuardController {
         workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) {
             [weak self] _ in
             MainActor.assumeIsolated { self?.handleSleep() }
+        }
+
+        // The backup breathing is for someone looking at the menu bar.
+        breathingGate = Self.initialBreathingGate()
+        let gateChanges: [(NSNotification.Name, @Sendable (inout BreathingGate) -> Void)] = [
+            (NSWorkspace.screensDidSleepNotification, { $0.screensAsleep = true }),
+            (NSWorkspace.screensDidWakeNotification, { $0.screensAsleep = false }),
+            (NSWorkspace.sessionDidResignActiveNotification, { $0.sessionInactive = true }),
+            (NSWorkspace.sessionDidBecomeActiveNotification, { $0.sessionInactive = false }),
+            (NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, {
+                $0.reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            }),
+        ]
+        for (name, change) in gateChanges {
+            workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateBreathingGate(change) }
+            }
+        }
+        // Not public API, but the same names loginwindow has posted for
+        // years; if they ever stop, the icon simply keeps breathing.
+        let distributed = DistributedNotificationCenter.default()
+        for (name, locked) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
+            distributed.addObserver(forName: .init(name), object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateBreathingGate { $0.screenLocked = locked } }
+            }
         }
 
         // EventKit tells us when the local calendar store changes, which is the
