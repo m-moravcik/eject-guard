@@ -27,18 +27,26 @@ struct Options {
     /// "light" or "dark" forces NSApp.appearance, to test a process whose
     /// appearance differs from the menu bar's.
     var appearance: String?
+    /// Something the app lives through over days, repeated between measured
+    /// windows to see whether it makes a frame dearer: "appearance" flips
+    /// NSApp.appearance light and dark `churnCount` times; "fullscreen" takes
+    /// a window of its own in and out of a full screen Space that many times.
+    var churn: String?
+    var churnCount = 50.0
 
     init(_ args: [String]) {
         var it = args.dropFirst().makeIterator()
         if let first = it.next() { mode = first }
         while let flag = it.next() {
             if flag == "--appearance" { appearance = it.next(); continue }
+            if flag == "--churn" { churn = it.next(); continue }
             guard let value = it.next().flatMap(Double.init) else { break }
             switch flag {
             case "--hz": hz = value
             case "--seconds": seconds = value
             case "--warmup": warmup = value
             case "--rounds": rounds = value
+            case "--churn-count": churnCount = value
             default: break
             }
         }
@@ -51,6 +59,23 @@ guard ["swiftui", "appkit", "idle"].contains(options.mode) else {
     exit(2)
 }
 
+/// How many times AppKit re-snapshotted the status item for the menu bar.
+/// Counted by swapping in a wrapper for the private `_updateReplicants`; a
+/// bench-only probe, never in the app. Zero if the method is not there.
+nonisolated(unsafe) var replicantUpdates = 0
+
+func countReplicantUpdates() {
+    let selector = NSSelectorFromString("_updateReplicants")
+    guard let method = class_getInstanceMethod(NSStatusItem.self, selector) else { return }
+    typealias Imp = @convention(c) (AnyObject, Selector) -> Void
+    let original = unsafeBitCast(method_getImplementation(method), to: Imp.self)
+    let wrapper: @convention(block) (AnyObject) -> Void = { item in
+        replicantUpdates += 1
+        original(item, selector)
+    }
+    method_setImplementation(method, imp_implementationWithBlock(wrapper))
+}
+
 func cpuSeconds() -> Double {
     var usage = rusage()
     getrusage(RUSAGE_SELF, &usage)
@@ -61,6 +86,31 @@ func cpuSeconds() -> Double {
 @MainActor
 func benchPose(_ phase: Int) -> LiftIcon.Pose {
     LiftIcon.pose(.backingUp, percent: nil, phase: phase, guarding: true)
+}
+
+/// A full screen Space is a new place the menu bar has to show the icon in.
+@MainActor
+func fullscreenChurn(_ times: Int, then next: @escaping @MainActor () -> Void) {
+    let window = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 400, height: 300),
+                          styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+    window.collectionBehavior = [.fullScreenPrimary]
+    window.isReleasedWhenClosed = false
+    NSApplication.shared.setActivationPolicy(.regular)
+    window.makeKeyAndOrderFront(nil)
+    NSApplication.shared.activate()
+    var left = times * 2
+    func toggle() {
+        guard left > 0 else {
+            window.orderOut(nil)
+            NSApplication.shared.setActivationPolicy(.accessory)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { next() }
+            return
+        }
+        left -= 1
+        window.toggleFullScreen(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { toggle() }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { toggle() }
 }
 
 /// Drives the frames and keeps the score.
@@ -86,7 +136,10 @@ final class Driver {
         DispatchQueue.main.asyncAfter(deadline: .now() + options.warmup) { self.measure() }
     }
 
+    @ObservationIgnored private var updatesStart = 0
+
     private func measure() {
+        updatesStart = replicantUpdates
         frames = 0
         cpuStart = cpuSeconds()
         wallStart = ProcessInfo.processInfo.systemUptime
@@ -104,11 +157,32 @@ final class Driver {
         let wall = ProcessInfo.processInfo.systemUptime - wallStart
         let perFrame = frames > 0 ? String(format: "%.2f", cpu / Double(frames) * 1000) : "-"
         round += 1
-        print(String(format: "round=%d mode=%@ hz=%.1f frames=%d wall=%.1fs cpu=%.3fs cpu%%=%.2f ms/frame=%@",
-                     round, options.mode, options.hz, frames, wall, cpu, cpu / wall * 100, perFrame))
+        let updates = replicantUpdates - updatesStart
+        let perFrame2 = frames > 0 ? String(format: "%.2f", Double(updates) / Double(frames)) : "-"
+        print(String(format: "round=%d mode=%@ hz=%.1f frames=%d wall=%.1fs cpu=%.3fs cpu%%=%.2f ms/frame=%@ snapshots=%d snapshots/frame=%@",
+                     round, options.mode, options.hz, frames, wall, cpu, cpu / wall * 100, perFrame, updates, perFrame2))
         fflush(stdout)
         if Double(round) >= options.rounds { exit(0) }
-        measure()
+        churn { self.measure() }
+    }
+
+    /// Runs the churn between two measured windows, outside both.
+    private func churn(then next: @escaping @MainActor () -> Void) {
+        if options.churn == "fullscreen" { return fullscreenChurn(Int(options.churnCount), then: next) }
+        guard options.churn == "appearance" else { return next() }
+        var left = Int(options.churnCount) * 2
+        func flip() {
+            guard left > 0 else {
+                NSApplication.shared.appearance = nil
+                // Let the last flip's redraws land before measuring again.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { next() }
+                return
+            }
+            left -= 1
+            NSApplication.shared.appearance = NSAppearance(named: left % 2 == 0 ? .aqua : .darkAqua)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { flip() }
+        }
+        flip()
     }
 }
 
@@ -144,6 +218,7 @@ final class AppKitBench: NSObject, NSApplicationDelegate {
     }
 }
 
+countReplicantUpdates()
 MainActor.assumeIsolated {
     switch options.appearance {
     case "light": NSApplication.shared.appearance = NSAppearance(named: .aqua)

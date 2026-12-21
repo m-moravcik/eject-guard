@@ -316,7 +316,15 @@ macOS 27.0.1 with `./bench.sh` and `sample`:
 
 The last row went back to the second one on a restart, in the middle of the
 same backup: the cost of a frame grows with the age of the process, for a
-reason not yet found. So when the breathing stops after a minute or more, the
+reason not yet found. What is known: every function on that path, from
+`_updateReplicants` through SwiftUI's `MenuBarExtraController` KVO handler to
+Auto Layout, got about 8x hotter together, so the old process redrew the
+status item about eight times per frame rather than doing more work per
+redraw; a fresh one redraws it once (`./bench.sh` counts them). It is not the
+number of replicants (one per Space, 5 on a Mac with 6 Spaces, unchanged
+after 9 hours), not leaked KVO observers, and neither 1800 appearance flips
+nor 10 trips through a full screen Space in a fresh process made a frame
+dearer. So when the breathing stops after a minute or more, the
 log gets one line with its frames, CPU and cost per frame, next to how long the
 process has been up (`BreathingMeter`). The same frames are `os_signpost`
 events under the app's subsystem, category `MenuBarIcon`, for Instruments.
