@@ -3,6 +3,9 @@
 #
 #   ./bench.sh                    # idle floor, then SwiftUI and AppKit at 4 Hz
 #   ./bench.sh swiftui --hz 20    # one mode, any rate
+#   ./bench.sh swiftui --rounds 4 --churn fullscreen --churn-count 10
+#       # repeat something the app lives through between measured rounds
+#       # (appearance or fullscreen) to see whether it makes a frame dearer
 #
 # Each run puts a real icon in the menu bar for a few seconds. Close the
 # menu bar's own menus while it runs; a tracked menu pauses status item
